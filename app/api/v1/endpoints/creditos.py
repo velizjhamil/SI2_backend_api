@@ -32,8 +32,8 @@ from app.api.v1.deps import get_current_user, get_db, require_admin, require_fea
 from app.api.v1.endpoints.ahorros import MONTO_MINIMO_APERTURA, _siguiente_secuencia
 from app.core.bitacora import registrar_accion
 from app.core.config import settings
-from app.services.amortizacion import calcular_cuota_inicial, generar_plan_pagos
-from app.services.cobro_cuotas import calcular_mora, resumir_morosidad
+from app.services.amortizacion import calcular_cuota_inicial, calcular_tea, calcular_teac, generar_plan_pagos
+from app.services.cobro_cuotas import CUOTAS_CERRADAS, calcular_mora, resumir_morosidad
 from app.services.scoring import score_application
 from app.services.credit_request_rules import (
     ESTADOS_SOLICITUD_EN_CURSO,
@@ -42,9 +42,13 @@ from app.services.credit_request_rules import (
     requires_field_evaluation,
     requires_field_evaluation_clause,
     validate_base_credit_request,
+    validate_vis_product_rate,
+    validate_vivienda_social,
 )
 from app.services.backups import SupabaseStorage
 from app.models.models import (
+    Notificacion,
+    NotificacionDestinatario,
     Credito,
     CuentaAhorro,
     EvaluacionCampo,
@@ -286,12 +290,18 @@ def _validar_datos_producto(db: Session, datos: dict) -> None:
     grace_days = datos.get("dias_gracia_mora")
     if not isinstance(grace_days, int) or grace_days < 0:
         raise HTTPException(status_code=400, detail="Los días de gracia no pueden ser negativos")
+    insurance_rate = datos.get("tasa_seguro_desgravamen", Decimal("0.00"))
+    if not isinstance(insurance_rate, Decimal) or insurance_rate < 0 or insurance_rate > 5:
+        raise HTTPException(status_code=400, detail="La tasa de seguro de desgravamen debe estar entre 0 y 5")
 
     for value, label in ((monto_min, "El monto mínimo"), (monto_max, "El monto máximo"),
                          (datos["tasa_interes_anual"], "La tasa anual"),
-                         (datos["tasa_mora_anual"], "La tasa de mora"), (ratio, "La relación cuota-ingreso")):
+                         (datos["tasa_mora_anual"], "La tasa de mora"),
+                         (insurance_rate, "La tasa de seguro de desgravamen"),
+                         (ratio, "La relación cuota-ingreso")):
         if value != value.quantize(Decimal("0.01")):
             raise HTTPException(status_code=400, detail=f"{label} admite hasta dos decimales")
+    validate_vis_product_rate(datos.get("tipo_credito_asfi"), datos["tasa_interes_anual"])
 
 
 def _a_centavos(value: Decimal) -> Decimal:
@@ -361,6 +371,7 @@ def _solicitud_out(solicitud: SolicitudCredito) -> dict:
         "resultado_comite": solicitud.resultado_comite,
         "canal_origen": solicitud.canal_origen or "VENTANILLA",
         "requiere_evaluacion": requires_field_evaluation(solicitud),
+        "vivienda_social": (solicitud.datos_declarados or {}).get("vivienda_social"),
         "socio": {
             "id": socio.id,
             "nombre_completo": f"{socio.nombre} {socio.apellido}",
@@ -461,10 +472,15 @@ def simular_solicitud_credito(
     )):
         raise HTTPException(status_code=400, detail="Los ingresos, egresos y deudas no pueden ser negativos")
 
-    cuota = _cuota_estimada(body.monto, body.plazo_meses, producto.tasa_interes_anual, producto.tipo_amortizacion)
-    total_intereses = _intereses_estimados(
-        body.monto, body.plazo_meses, producto.tasa_interes_anual, producto.tipo_amortizacion
+    plan = generar_plan_pagos(
+        monto=body.monto,
+        tasa_anual=producto.tasa_interes_anual,
+        plazo_meses=body.plazo_meses,
+        tipo_amortizacion=producto.tipo_amortizacion,
+        fecha_desembolso=date.today(),
+        tasa_seguro_desgravamen=producto.tasa_seguro_desgravamen,
     )
+    cuota = plan["cuotas"][0]["cuota"]
     dentro_de_monto = producto.monto_min <= body.monto <= producto.monto_max
     dentro_de_plazo = producto.plazo_min_meses <= body.plazo_meses <= producto.plazo_max_meses
     errores = []
@@ -496,8 +512,12 @@ def simular_solicitud_credito(
         "monto": body.monto,
         "plazo_meses": body.plazo_meses,
         "tasa_interes": producto.tasa_interes_anual,
+        "tasa_seguro_desgravamen": producto.tasa_seguro_desgravamen,
         "cuota_estimada": cuota,
-        "total_intereses_estimado": total_intereses,
+        "total_intereses_estimado": plan["total_interes"],
+        "total_seguro": plan["total_seguro"],
+        "tea": plan["tea"],
+        "teac": plan["teac"],
         "capacidad_pago": capacidad_pago,
         "relacion_cuota_ingreso": relacion,
         "relacion_maxima": producto.relacion_cuota_ingreso_max,
@@ -746,6 +766,7 @@ def crear_solicitud_credito(
     datos = body.model_dump()
     datos["evaluacion"] = body.evaluacion.model_dump()
     _validar_datos_solicitud(producto, datos)
+    vivienda_social = validate_vivienda_social(producto, body.vivienda_social, producto.tasa_interes_anual)
     if has_in_progress_request(db, socio.id):
         raise HTTPException(status_code=409, detail="El socio ya tiene una solicitud en curso")
 
@@ -790,6 +811,7 @@ def crear_solicitud_credito(
         destino_detalle=body.destino_detalle.strip() if body.destino_detalle else None,
         observaciones=body.observaciones,
         cooperativa_id=cooperativa_id,
+        datos_declarados=None if vivienda_social is None else {"vivienda_social": vivienda_social},
     )
     db.add(solicitud)
     db.flush()
@@ -1532,6 +1554,7 @@ def obtener_plan_pagos_solicitud(
             tasa_anual=solicitud.tasa_interes,
             plazo_meses=solicitud.plazo_meses,
             tipo_amortizacion=solicitud.producto.tipo_amortizacion,
+            tasa_seguro_desgravamen=solicitud.producto.tasa_seguro_desgravamen,
             fecha_desembolso=fecha_desembolso,
         )
         fecha_primer_vencimiento = plan["fecha_primer_vencimiento"]
@@ -1544,6 +1567,7 @@ def obtener_plan_pagos_solicitud(
             tasa_anual=solicitud.tasa_interes,
             plazo_meses=solicitud.plazo_meses,
             tipo_amortizacion=solicitud.producto.tipo_amortizacion,
+            tasa_seguro_desgravamen=solicitud.producto.tasa_seguro_desgravamen,
             fecha_desembolso=fecha_desembolso,
             fecha_primer_vencimiento=fecha_primer_vencimiento,
         )
@@ -1618,6 +1642,15 @@ def actualizar_solicitud_credito(
     _validar_datos_solicitud(producto, merged)
     if not eval_values:
         raise HTTPException(status_code=400, detail="Debe proporcionar la evaluación socioeconómica")
+    declarados = dict(solicitud.datos_declarados or {})
+    vivienda_social = validate_vivienda_social(
+        producto, cambios.get("vivienda_social") or declarados.get("vivienda_social"),
+        producto.tasa_interes_anual,
+    )
+    declarados.pop("vivienda_social", None)
+    if vivienda_social is not None:
+        declarados["vivienda_social"] = vivienda_social
+    solicitud.datos_declarados = declarados or None
 
     for field in ("monto", "plazo_meses", "destino", "destino_detalle", "observaciones"):
         if field in cambios:
@@ -1994,6 +2027,7 @@ def actualizar_producto_crediticio(
         "plazo_min_meses": producto.plazo_min_meses,
         "plazo_max_meses": producto.plazo_max_meses,
         "tasa_interes_anual": producto.tasa_interes_anual,
+        "tasa_seguro_desgravamen": producto.tasa_seguro_desgravamen,
         "tipo_amortizacion": producto.tipo_amortizacion,
         "dias_gracia_mora": producto.dias_gracia_mora,
         "tasa_mora_anual": producto.tasa_mora_anual,
@@ -2091,6 +2125,7 @@ def _cuota_credito_out(cuota) -> dict:
         "saldo_inicial": cuota.saldo_inicial,
         "capital": cuota.monto_capital,
         "interes": cuota.monto_interes,
+        "seguro": cuota.monto_seguro,
         "cuota": cuota.monto_cuota_total,
         "saldo_final": cuota.saldo_final,
         "estado_pago": cuota.estado_pago or "PENDIENTE",
@@ -2136,15 +2171,34 @@ def _credito_detalle_out(credito: Credito) -> dict:
         },
         "proxima_cuota": None if pendiente is None else _cuota_credito_out(pendiente),
         "cuotas_pagadas": sum(row.estado_pago == "PAGADA" for row in cuotas),
-        "cuotas_totales": len(cuotas),
+        "cuotas_totales": sum(row.estado_pago != "REPROGRAMADA" for row in cuotas),
+        "numero_reprogramaciones": credito.numero_reprogramaciones or 0,
         "estado_mora": None if credito.mora is None else credito.mora.estado,
         "dias_de_retaso": None if credito.mora is None else credito.mora.dias_de_retaso,
         "cronograma": [_cuota_credito_out(row) for row in cuotas],
+        "total_seguro": sum(
+            (Decimal(str(row.monto_seguro or 0)) for row in cuotas if row.estado_pago != "REPROGRAMADA"),
+            Decimal("0.00"),
+        ),
+        **_tasas_efectivas_credito(credito, cuotas),
         "transaccion_desembolso_id": credito.transaccion_desembolso_id,
         "usuario": None if credito.usuario is None else {
             "id": credito.usuario.id,
             "nombre": credito.usuario.nombre,
         },
+    }
+
+
+def _tasas_efectivas_credito(credito: Credito, cuotas: list[TablaAmortizacion]) -> dict:
+    """TEA from the credit rate and TEAC from the installments the client still owes or paid."""
+    if credito.tasa_interes is None:
+        return {"tea": None, "teac": None}
+    vigentes = [row for row in cuotas if row.estado_pago != "REPROGRAMADA"]
+    if not vigentes or credito.monto_aprobado is None:
+        return {"tea": calcular_tea(Decimal(credito.tasa_interes)), "teac": None}
+    return {
+        "tea": calcular_tea(Decimal(credito.tasa_interes)),
+        "teac": calcular_teac(Decimal(credito.monto_aprobado), [Decimal(row.monto_cuota_total) for row in vigentes]),
     }
 
 
@@ -2155,7 +2209,7 @@ def _credito_lista_out(credito: Credito) -> dict:
         "monto_aprobado", "saldo_pendiente", "tasa_interes", "plazo_meses",
         "tipo_amortizacion", "fecha_desembolso", "modalidad_desembolso",
         "cuenta_desembolso", "solicitud", "proxima_cuota", "cuotas_pagadas",
-        "cuotas_totales", "estado_mora", "dias_de_retaso",
+        "cuotas_totales", "estado_mora", "dias_de_retaso", "numero_reprogramaciones",
     )}
 
 
@@ -2356,7 +2410,7 @@ def _deuda_cuota_out(credito: Credito, fecha: date | None = None) -> dict:
     cuota = next(
         (
             row for row in sorted(credito.cronograma, key=lambda row: row.numero_cuota)
-            if (row.estado_pago or "PENDIENTE") not in {"PAGADA", "PAGADO"}
+            if (row.estado_pago or "PENDIENTE") not in CUOTAS_CERRADAS
         ),
         None,
     )
@@ -2445,7 +2499,12 @@ def _pago_out(db: Session, pago: PagoCuota) -> dict:
             cuenta = {"id": cuenta_row.id, "numero": cuenta_row.numero}
     total = pago.monto_total
     if total is None:
-        total = pago.monto_capital + pago.monto_interes_pagado + (pago.monto_mora or Decimal("0.00"))
+        total = (
+            pago.monto_capital
+            + pago.monto_interes_pagado
+            + (pago.monto_seguro or Decimal("0.00"))
+            + (pago.monto_mora or Decimal("0.00"))
+        )
     return {
         "id": pago.id,
         "numero_recibo": pago.numero_recibo,
@@ -2460,6 +2519,7 @@ def _pago_out(db: Session, pago: PagoCuota) -> dict:
         "numero_cuota": pago.cuota.numero_cuota,
         "capital": pago.monto_capital,
         "interes": pago.monto_interes_pagado,
+        "seguro": pago.monto_seguro,
         "mora": pago.monto_mora or Decimal("0.00"),
         "total": total,
         "dias_atraso": pago.dias_atraso or 0,
@@ -2520,7 +2580,7 @@ def cobrar_cuota(
     cuota = next(
         (
             row for row in sorted(credito.cronograma, key=lambda row: row.numero_cuota)
-            if (row.estado_pago or "PENDIENTE") not in {"PAGADA", "PAGADO"}
+            if (row.estado_pago or "PENDIENTE") not in CUOTAS_CERRADAS
         ),
         None,
     )
@@ -2594,6 +2654,7 @@ def cobrar_cuota(
     pago = PagoCuota(
         monto_capital=cuota.monto_capital,
         monto_interes_pagado=cuota.monto_interes,
+        monto_seguro=cuota.monto_seguro,
         monto_mora=mora,
         tabla_amortizacion_id=cuota.id,
         credito_id=credito.id,
@@ -2613,7 +2674,7 @@ def cobrar_cuota(
     credito.saldo_pendiente = max(credito.saldo_pendiente - cuota.monto_capital, Decimal("0.00"))
     restantes = [
         row for row in credito.cronograma
-        if row.id != cuota.id and (row.estado_pago or "PENDIENTE") not in {"PAGADA", "PAGADO"}
+        if row.id != cuota.id and (row.estado_pago or "PENDIENTE") not in CUOTAS_CERRADAS
     ]
     if not restantes:
         credito.estado = "CANCELADO"
@@ -2810,6 +2871,7 @@ def desembolsar_solicitud_credito(
         tasa_anual=solicitud.tasa_interes,
         plazo_meses=solicitud.plazo_meses,
         tipo_amortizacion=solicitud.producto.tipo_amortizacion,
+        tasa_seguro_desgravamen=solicitud.producto.tasa_seguro_desgravamen,
         fecha_desembolso=hoy,
         fecha_primer_vencimiento=primer_vencimiento,
     )
@@ -2838,6 +2900,7 @@ def desembolsar_solicitud_credito(
         TablaAmortizacion(
             numero_cuota=row["numero"], fecha_vencimiento=row["fecha_vencimiento"],
             monto_capital=row["capital"], monto_interes=row["interes"],
+            monto_seguro=row["seguro"],
             monto_cuota_total=row["cuota"], estado_pago="PENDIENTE",
             credito_id=credito.id, saldo_inicial=row["saldo_inicial"],
             saldo_final=row["saldo_final"], monto_pagado=Decimal("0.00"),
@@ -3253,6 +3316,21 @@ def _oferta_out(db, offer):
     return {"id":offer.id,"socio":{"id":socio.id,"nombre_completo":f"{socio.nombre} {socio.apellido}","ci":socio.ci},"credito_origen":{"id":credit.id,"numero_credito":credit.numero_credito,"estado":credit.estado},"producto":{"id":product.id,"codigo":product.codigo,"nombre":product.nombre},"moneda":currency.codigo_iso if currency else None,"monto_sugerido":offer.monto_sugerido,"plazo_meses":offer.plazo_meses,"tasa_interes":offer.tasa_interes,"cuota_estimada":offer.cuota_estimada,"probabilidad_mora":offer.probabilidad_mora,"nivel_riesgo":offer.nivel_riesgo,"motivos":offer.motivos,"estado":offer.estado,"fecha_generacion":offer.fecha_generacion,"fecha_vencimiento":offer.fecha_vencimiento,"solicitud_generada":None if request is None else {"id":request.id,"numero_solicitud":request.numero_solicitud}}
 
 
+def _notificar_oferta_recredito(db, offer, socio, sender):
+    """Drop a new pre-approved offer in the member's app inbox; members without an account are skipped."""
+    if socio.usuario_id is None:
+        return
+    mensaje = (f"Tienes una oferta de re-crédito preaprobada por {offer.monto_sugerido:.2f} a {offer.plazo_meses} meses, "
+               f"con una tasa de {offer.tasa_interes}% anual y una cuota estimada de {offer.cuota_estimada:.2f}. "
+               f"Vigente hasta el {offer.fecha_vencimiento.strftime('%d/%m/%Y')}.")
+    notificacion = Notificacion(cooperativa_id=offer.cooperativa_id, tipo="PROMOCION",
+                                titulo="Nueva oferta de re-crédito preaprobada", mensaje=mensaje,
+                                destino="SOCIO", usuario_id=sender.id, total_destinatarios=1)
+    notificacion.destinatarios = [NotificacionDestinatario(socio_id=socio.id, usuario_id=socio.usuario_id,
+                                                           mensaje=mensaje)]
+    db.add(notificacion)
+
+
 @router.post("/recreditos/generar", response_model=GeneracionRecreditosOut)
 def generar_ofertas_recredito(request: Request, usuario: Usuario=Depends(get_current_user), db: Session=Depends(get_db), _feature: Usuario=Depends(require_feature("recredito_ia"))):
     coop_id=_validar_escritor_solicitud(usuario)
@@ -3283,9 +3361,11 @@ def generar_ofertas_recredito(request: Request, usuario: Usuario=Depends(get_cur
         arrears_count=db.execute(text("SELECT count(*) FROM pago_cuota p JOIN tabla_amortizacion t ON t.id=p.tabla_amortizacion_id WHERE p.credito_id=:cid AND p.dias_atraso > :grace"),{"cid":credit.id,"grace":product.dias_gracia_mora}).scalar_one()
         member_months=max(0,(date.today().year-socio.fecha_registro.year)*12+date.today().month-socio.fecha_registro.month)
         result=predecir_mora({"ratio_cuota_ingreso":installment/evaluation.ingreso_mensual*100,"asfi":evaluation.calificacion_asfi or "A","antiguedad_laboral_meses":evaluation.antiguedad_laboral_meses or 0,"endeudamiento":evaluation.cuota_deudas_mensual/evaluation.ingreso_mensual*100,"antiguedad_socio_meses":member_months,"ahorro_ratio":Decimal(str(active_savings))/amount*100 if amount else Decimal("0"),"atrasos_previos":int(arrears_count)})
+        if result["nivel_riesgo"]=="ALTO": omitted+=1; continue
         motivo=f"Crédito {credit.numero_credito} {('cancelado' if credit.estado=='CANCELADO' else 'vigente con al menos 70% del principal pagado')} sin atrasos"
         offer=OfertaRecredito(cooperativa_id=coop_id,socio_id=socio.id,credito_origen_id=credit.id,producto_credito_id=product.id,monto_sugerido=amount,plazo_meses=term,tasa_interes=product.tasa_interes_anual,cuota_estimada=installment,probabilidad_mora=result["probabilidad_mora"],nivel_riesgo=result["nivel_riesgo"],motivos=[motivo],fecha_vencimiento=date.today()+timedelta(days=30),usuario_id=usuario.id)
         db.add(offer); db.flush(); generated.append(_oferta_out(db,offer))
+        _notificar_oferta_recredito(db, offer, socio, usuario)
     registrar_accion(db,accion="GENERAR_RECREDITOS",modulo="CREDITOS",usuario_id=usuario.id,cooperativa_id=coop_id,descripcion=f"Generadas {len(generated)} ofertas de re-crédito",request=request); db.commit()
     return {"generadas":len(generated),"omitidas":omitted,"ofertas":generated}
 

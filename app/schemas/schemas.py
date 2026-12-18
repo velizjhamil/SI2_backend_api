@@ -279,6 +279,12 @@ class TipoCambioUpdate(BaseModel):
     fuente: str | None = Field(default=None, min_length=1, max_length=30)
 
 
+TipoCreditoAsfi = Literal[
+    "EMPRESARIAL", "PYME", "MICROCREDITO", "MICROCREDITO_AGROPECUARIO", "CONSUMO",
+    "VIVIENDA_HIPOTECARIA", "VIVIENDA_SIN_GARANTIA", "VIVIENDA_SOCIAL",
+]
+
+
 class ProductoCreditoCreate(BaseModel):
     codigo: str
     nombre: str
@@ -289,6 +295,7 @@ class ProductoCreditoCreate(BaseModel):
     plazo_min_meses: int
     plazo_max_meses: int
     tasa_interes_anual: Decimal
+    tasa_seguro_desgravamen: Decimal = Field(default=Decimal("0.00"), ge=0, le=5)
     tipo_amortizacion: str
     dias_gracia_mora: int = 0
     tasa_mora_anual: Decimal = Decimal("0.00")
@@ -296,10 +303,7 @@ class ProductoCreditoCreate(BaseModel):
     requiere_garantia: bool = False
     cobertura_minima_garantia: Decimal = Field(default=Decimal("100.00"), ge=0, le=Decimal("9999.99"))
     monto_aprobacion_directa: Decimal = Field(default=Decimal("0.00"), ge=0)
-    tipo_credito_asfi: Literal[
-        "MICROCREDITO", "MICROCREDITO_AGROPECUARIO", "CONSUMO",
-        "VIVIENDA_HIPOTECARIA", "VIVIENDA_SIN_GARANTIA",
-    ] | None = None
+    tipo_credito_asfi: TipoCreditoAsfi | None = None
     sector_productivo: bool = False
 
 
@@ -312,6 +316,7 @@ class ProductoCreditoUpdate(BaseModel):
     plazo_min_meses: int | None = None
     plazo_max_meses: int | None = None
     tasa_interes_anual: Decimal | None = None
+    tasa_seguro_desgravamen: Decimal | None = Field(None, ge=0, le=5)
     tipo_amortizacion: str | None = None
     dias_gracia_mora: int | None = None
     tasa_mora_anual: Decimal | None = None
@@ -319,10 +324,7 @@ class ProductoCreditoUpdate(BaseModel):
     requiere_garantia: bool | None = None
     cobertura_minima_garantia: Decimal | None = Field(None, ge=0, le=Decimal("9999.99"))
     monto_aprobacion_directa: Decimal | None = Field(None, ge=0)
-    tipo_credito_asfi: Literal[
-        "MICROCREDITO", "MICROCREDITO_AGROPECUARIO", "CONSUMO",
-        "VIVIENDA_HIPOTECARIA", "VIVIENDA_SIN_GARANTIA",
-    ] | None = None
+    tipo_credito_asfi: TipoCreditoAsfi | None = None
     sector_productivo: bool | None = None
 
 
@@ -343,6 +345,7 @@ class ProductoCreditoOut(BaseModel):
     plazo_min_meses: int
     plazo_max_meses: int
     tasa_interes_anual: Decimal
+    tasa_seguro_desgravamen: Decimal
     tipo_amortizacion: str
     dias_gracia_mora: int
     tasa_mora_anual: Decimal
@@ -457,6 +460,20 @@ class EvaluacionOut(BaseModel):
     fecha: date
 
 
+class ViviendaSocialIn(BaseModel):
+    valor_vivienda: Decimal = Field(gt=0)
+    tipo_inmueble: Literal["CASA", "DEPARTAMENTO"]
+    unica_vivienda: bool
+
+
+class ViviendaSocialOut(BaseModel):
+    valor_vivienda: Decimal
+    tipo_inmueble: str
+    unica_vivienda: bool
+    valor_ufv: Decimal
+    tasa_maxima: Decimal
+
+
 class SolicitudCreditoCreate(BaseModel):
     socio_id: int
     producto_id: int
@@ -466,6 +483,7 @@ class SolicitudCreditoCreate(BaseModel):
     destino_detalle: str | None = None
     observaciones: str | None = None
     evaluacion: EvaluacionCreditoCreate
+    vivienda_social: ViviendaSocialIn | None = None
 
 
 class SolicitudCreditoUpdate(BaseModel):
@@ -476,6 +494,7 @@ class SolicitudCreditoUpdate(BaseModel):
     destino_detalle: str | None = None
     observaciones: str | None = None
     evaluacion: EvaluacionCreditoUpdate | None = None
+    vivienda_social: ViviendaSocialIn | None = None
 
 
 class SolicitudAnulacionIn(BaseModel):
@@ -657,6 +676,7 @@ class SolicitudOut(BaseModel):
     cobertura: CoberturaOut | None = None
     canal_origen: str = "VENTANILLA"
     requiere_evaluacion: bool = False
+    vivienda_social: ViviendaSocialOut | None = None
 
 
 class VotoComiteIn(BaseModel):
@@ -726,8 +746,12 @@ class SolicitudSimulacionOut(BaseModel):
     monto: Decimal
     plazo_meses: int
     tasa_interes: Decimal
+    tasa_seguro_desgravamen: Decimal
     cuota_estimada: Decimal
     total_intereses_estimado: Decimal
+    total_seguro: Decimal
+    tea: Decimal | None = None
+    teac: Decimal | None = None
     capacidad_pago: Decimal | None
     relacion_cuota_ingreso: Decimal | None
     relacion_maxima: Decimal
@@ -772,6 +796,7 @@ class CuotaOut(BaseModel):
     saldo_inicial: Decimal | None
     capital: Decimal
     interes: Decimal
+    seguro: Decimal
     cuota: Decimal
     saldo_final: Decimal | None
     estado_pago: str
@@ -788,7 +813,10 @@ class PlanPagosOut(BaseModel):
     cuotas: list[CuotaOut]
     total_capital: Decimal
     total_interes: Decimal
+    total_seguro: Decimal
     total_pagar: Decimal
+    tea: Decimal
+    teac: Decimal
 
 
 class CreditoSocioOut(BaseModel):
@@ -839,10 +867,14 @@ class CreditoOut(BaseModel):
     cuotas_totales: int
     estado_mora: Literal["AL_DIA", "EN_MORA"] | None = None
     dias_de_retaso: int | None = None
+    numero_reprogramaciones: int = 0
 
 
 class CreditoDetalleOut(CreditoOut):
     cronograma: list[CuotaOut]
+    total_seguro: Decimal
+    tea: Decimal | None = None
+    teac: Decimal | None = None
     transaccion_desembolso_id: int | None
     usuario: UsuarioDesembolsoOut | None
 
@@ -885,6 +917,7 @@ class PagoOut(BaseModel):
     numero_cuota: int
     capital: Decimal
     interes: Decimal
+    seguro: Decimal
     mora: Decimal
     total: Decimal
     dias_atraso: int

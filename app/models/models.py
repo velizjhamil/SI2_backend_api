@@ -360,11 +360,13 @@ class ProductoCredito(Base):
         CheckConstraint("plazo_min_meses > 0 AND plazo_min_meses <= plazo_max_meses", name="chk_producto_credito_plazos"),
         CheckConstraint("tasa_interes_anual >= 0 AND tasa_interes_anual <= 100", name="chk_producto_credito_tasa"),
         CheckConstraint("tasa_mora_anual >= 0 AND tasa_mora_anual <= 100", name="chk_producto_credito_tasa_mora"),
+        CheckConstraint("tasa_seguro_desgravamen >= 0 AND tasa_seguro_desgravamen <= 5", name="chk_producto_credito_tasa_seguro_desgravamen"),
         CheckConstraint("relacion_cuota_ingreso_max > 0 AND relacion_cuota_ingreso_max <= 100", name="chk_producto_credito_ratio"),
         CheckConstraint("dias_gracia_mora >= 0", name="chk_producto_credito_gracia"),
         CheckConstraint(
             "tipo_credito_asfi IS NULL OR tipo_credito_asfi IN "
-            "('MICROCREDITO','MICROCREDITO_AGROPECUARIO','CONSUMO','VIVIENDA_HIPOTECARIA','VIVIENDA_SIN_GARANTIA')",
+            "('EMPRESARIAL','PYME','MICROCREDITO','MICROCREDITO_AGROPECUARIO','CONSUMO',"
+            "'VIVIENDA_HIPOTECARIA','VIVIENDA_SIN_GARANTIA','VIVIENDA_SOCIAL')",
             name="chk_producto_credito_tipo_asfi",
         ),
     )
@@ -380,6 +382,7 @@ class ProductoCredito(Base):
     plazo_min_meses: Mapped[int] = mapped_column(Integer, nullable=False)
     plazo_max_meses: Mapped[int] = mapped_column(Integer, nullable=False)
     tasa_interes_anual = mapped_column(Numeric(5, 2), nullable=False)
+    tasa_seguro_desgravamen = mapped_column(Numeric(5, 2), nullable=False, default=0, server_default="0.00")
     tipo_amortizacion: Mapped[str] = mapped_column(String(10), nullable=False)
     dias_gracia_mora: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     tasa_mora_anual = mapped_column(Numeric(5, 2), nullable=False, default=0, server_default="0")
@@ -607,6 +610,7 @@ class Credito(Base):
     # Database FK is installed by migration 017; no Transaccion ORM exists in this project.
     transaccion_desembolso_id: Mapped[int | None] = mapped_column(Integer)
     usuario_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("usuario.id"))
+    numero_reprogramaciones: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     fecha_creacion = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
 
     solicitud: Mapped["SolicitudCredito"] = relationship()
@@ -632,6 +636,7 @@ class TablaAmortizacion(Base):
     monto_capital = mapped_column(Numeric(12, 2), nullable=False)
     monto_interes = mapped_column(Numeric(12, 2), nullable=False)
     monto_cuota_total = mapped_column(Numeric(12, 2), nullable=False)
+    monto_seguro = mapped_column(Numeric(12, 2), nullable=False, default=0, server_default="0.00")
     estado_pago: Mapped[str | None] = mapped_column(String(20), default="PENDIENTE", server_default="PENDIENTE")
     credito_id: Mapped[int] = mapped_column(Integer, ForeignKey("credito.id"), nullable=False)
     saldo_inicial = mapped_column(Numeric(14, 2))
@@ -661,6 +666,7 @@ class PagoCuota(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     monto_capital = mapped_column(Numeric(12, 2), nullable=False)
     monto_interes_pagado = mapped_column(Numeric(12, 2), nullable=False)
+    monto_seguro = mapped_column(Numeric(12, 2), nullable=False, default=0, server_default="0.00")
     monto_mora = mapped_column(Numeric(12, 2), default=0, server_default="0.00")
     fecha = mapped_column(TIMESTAMP(timezone=False), server_default=func.now())
     tabla_amortizacion_id: Mapped[int] = mapped_column(
@@ -1297,3 +1303,106 @@ class NotificacionDestinatario(Base):
 
     notificacion: Mapped["Notificacion"] = relationship(back_populates="destinatarios")
     socio: Mapped["Socio"] = relationship()
+
+
+class EncuestaSatisfaccion(Base):
+    """Calificación de un servicio hecha por un socio (CRM de feedback)."""
+
+    __tablename__ = "encuesta_satisfaccion"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    cooperativa_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("cooperativa.id"), nullable=False)
+    socio_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("socio.id"), nullable=False)
+    servicio: Mapped[str] = mapped_column(String(20), nullable=False)
+    calificacion: Mapped[int] = mapped_column(Integer, nullable=False)
+    recomendaria: Mapped[int | None] = mapped_column(Integer)
+    comentario: Mapped[str | None] = mapped_column(Text)
+    canal: Mapped[str] = mapped_column(String(10), nullable=False)
+    fecha_creacion = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("servicio IN ('CREDITO','AHORRO','CAJA','ATENCION','APP_MOVIL','OTRO')",
+                        name="chk_encuesta_servicio"),
+        CheckConstraint("calificacion BETWEEN 1 AND 5", name="chk_encuesta_calificacion"),
+        CheckConstraint("recomendaria IS NULL OR recomendaria BETWEEN 0 AND 10", name="chk_encuesta_recomendaria"),
+        CheckConstraint("canal IN ('WEB','MOVIL')", name="chk_encuesta_canal"),
+        Index("ix_encuesta_cooperativa_fecha", "cooperativa_id", "fecha_creacion"),
+    )
+
+    socio: Mapped["Socio"] = relationship()
+
+
+class Reclamo(Base):
+    """Customer claim at the Punto de Reclamo (Ley 393), escalable to ASFI."""
+
+    __tablename__ = "reclamo"
+    __table_args__ = (
+        UniqueConstraint("cooperativa_id", "numero_reclamo", name="uq_reclamo_cooperativa_numero"),
+        CheckConstraint("tipo IN ('CREDITO','AHORRO','CAJA','COBRO_INDEBIDO','ATENCION','OTRO')", name="chk_reclamo_tipo"),
+        CheckConstraint("canal IN ('MOVIL','VENTANILLA')", name="chk_reclamo_canal"),
+        CheckConstraint(
+            "estado IN ('REGISTRADO','EN_ATENCION','RESPONDIDO','CERRADO','ESCALADO_ASFI')", name="chk_reclamo_estado",
+        ),
+        Index("ix_reclamo_cooperativa_estado", "cooperativa_id", "estado"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    cooperativa_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("cooperativa.id"), nullable=False)
+    socio_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("socio.id"), nullable=False)
+    credito_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("credito.id"))
+    numero_reclamo: Mapped[str] = mapped_column(String(20), nullable=False)
+    tipo: Mapped[str] = mapped_column(String(20), nullable=False)
+    descripcion: Mapped[str] = mapped_column(Text, nullable=False)
+    canal: Mapped[str] = mapped_column(String(10), nullable=False)
+    estado: Mapped[str] = mapped_column(String(15), nullable=False, default="REGISTRADO", server_default="REGISTRADO")
+    fecha_registro = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    fecha_limite_respuesta = mapped_column(Date, nullable=False)
+    usuario_atencion_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("usuario.id"))
+    respuesta: Mapped[str | None] = mapped_column(Text)
+    procedente: Mapped[bool | None] = mapped_column(Boolean)
+    fecha_respuesta = mapped_column(TIMESTAMP(timezone=True))
+    conforme: Mapped[bool | None] = mapped_column(Boolean)
+    motivo_disconformidad: Mapped[str | None] = mapped_column(Text)
+    fecha_cierre = mapped_column(TIMESTAMP(timezone=True))
+    fecha_escalamiento = mapped_column(TIMESTAMP(timezone=True))
+    ampliaciones: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    motivo_ampliacion: Mapped[str | None] = mapped_column(Text)
+    notificado_asfi: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+
+    socio: Mapped["Socio"] = relationship()
+    usuario_atencion: Mapped["Usuario | None"] = relationship()
+
+
+class ReprogramacionCredito(Base):
+    """Rescheduling request of a disbursed credit (ASFI reprogramación) and its outcome."""
+
+    __tablename__ = "reprogramacion_credito"
+    __table_args__ = (
+        CheckConstraint("estado IN ('SOLICITADA','APROBADA','RECHAZADA')", name="chk_reprogramacion_estado"),
+        CheckConstraint("canal IN ('MOVIL','VENTANILLA')", name="chk_reprogramacion_canal"),
+        CheckConstraint("nuevo_plazo_meses > 0", name="chk_reprogramacion_plazo"),
+        Index("ix_reprogramacion_cooperativa_estado", "cooperativa_id", "estado"),
+        Index("ix_reprogramacion_credito", "credito_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    cooperativa_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("cooperativa.id"), nullable=False)
+    credito_id: Mapped[int] = mapped_column(Integer, ForeignKey("credito.id"), nullable=False)
+    estado: Mapped[str] = mapped_column(String(12), nullable=False, default="SOLICITADA", server_default="SOLICITADA")
+    canal: Mapped[str] = mapped_column(String(10), nullable=False)
+    motivo: Mapped[str] = mapped_column(Text, nullable=False)
+    nuevo_plazo_meses: Mapped[int] = mapped_column(Integer, nullable=False)
+    saldo_capital = mapped_column(Numeric(14, 2))
+    interes_diferido = mapped_column(Numeric(14, 2))
+    interes_corrido = mapped_column(Numeric(14, 2))
+    seguro_diferido = mapped_column(Numeric(14, 2))
+    mora_condonada = mapped_column(Numeric(14, 2))
+    plazo_anterior: Mapped[int | None] = mapped_column(Integer)
+    cuotas_reprogramadas: Mapped[int | None] = mapped_column(Integer)
+    motivo_rechazo: Mapped[str | None] = mapped_column(Text)
+    usuario_solicitud_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("usuario.id"))
+    usuario_resolucion_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("usuario.id"))
+    fecha_solicitud = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    fecha_resolucion = mapped_column(TIMESTAMP(timezone=True))
+
+    credito: Mapped["Credito"] = relationship()
